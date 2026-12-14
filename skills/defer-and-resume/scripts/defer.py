@@ -22,14 +22,6 @@ RESULT_TIMEOUT = 124
 RESULT_CANCELLED = 130
 DEFAULT_GC_OLDER_THAN_HOURS = 168.0
 
-WAIT_ARMED = "armed"
-WAIT_WAITING = "waiting"
-WAIT_KEEPALIVE_PENDING = "keepalive_pending"
-WAIT_COMPLETION_PENDING = "completion_pending"
-WAIT_DISARMED = "disarmed"
-WAIT_EXPIRED = "expired"
-WAIT_CANCELLED = "cancelled"
-
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -180,41 +172,6 @@ def write_result_if_absent(task_dir: Path, value: dict[str, Any]) -> bool:
     return True
 
 
-def wait_path(task_dir: Path) -> Path:
-    return task_dir / "wait.json"
-
-
-def read_wait_state(task_dir: Path) -> dict[str, Any]:
-    path = wait_path(task_dir)
-    if path.exists():
-        value = read_json(path)
-        if not isinstance(value.get("state"), str):
-            raise ValueError(f"{path} must contain a string state")
-        consumed = value.get("consumed_attention_ids", [])
-        if not isinstance(consumed, list) or not all(isinstance(event_id, str) for event_id in consumed):
-            raise ValueError(f"{path} consumed_attention_ids must be a list of strings")
-        return value
-    metadata = read_json(task_dir / "metadata.json")
-    value = {
-        "version": 1,
-        "state": WAIT_ARMED if metadata.get("wait_on_start", True) else WAIT_DISARMED,
-        "armed_at": metadata.get("registered_at", now_iso()),
-        "updated_at": now_iso(),
-    }
-    write_json_atomic(path, value)
-    return value
-
-
-def update_wait_state(task_dir: Path, state: str, **fields: Any) -> dict[str, Any]:
-    value = read_wait_state(task_dir)
-    value.update(fields)
-    value["version"] = 1
-    value["state"] = state
-    value["updated_at"] = now_iso()
-    write_json_atomic(wait_path(task_dir), value)
-    return value
-
-
 def stale_worker_result(task_dir: Path) -> dict[str, Any] | None:
     result_path = task_dir / "result.json"
     if result_path.exists():
@@ -240,6 +197,55 @@ def stale_worker_result(task_dir: Path) -> dict[str, Any] | None:
     }
     write_result_if_absent(task_dir, value)
     return read_json(task_dir / "result.json")
+
+
+def notify_owner(task_dir: Path, hmux: str) -> None:
+    """Claim nearby completions in this thread. Never replay an uncertain send."""
+    request = "defer-" + task_dir.name
+    owner = task_dir.parent.name
+    if owner != thread_id():
+        raise ValueError("defer notification belongs to another thread")
+    # Only completed notification tasks publish a marker. Claiming by rename
+    # prevents two simultaneous completions from queuing the same event.
+    ready = task_dir / "notify.ready"
+    ready.touch(exist_ok=False, mode=0o600)
+    time.sleep(1)
+    claimed = []
+    for marker in sorted(task_dir.parent.glob("*/notify.ready")):
+        path = marker.parent
+        try:
+            marker.rename(path / "notify.claimed")
+        except FileNotFoundError:
+            continue
+        if not (path / "cancel.json").exists() and not read_json(path / "result.json")["cancelled"]:
+            claimed.append(path)
+    if not claimed:
+        return
+
+    def record(state: str, **fields: Any) -> None:
+        for path in claimed:
+            write_json_atomic(path / "notify.json", dict(
+                state=state, request_id=request, updated_at=now_iso(), **fields))
+
+    record("sending")
+    # Never put untrusted stdout, argv, or task names into a new user turn.
+    message = "Background work finished. Read the results and continue the original task.\n" + "\n".join(
+        str(path / "result.json") for path in claimed)
+    try:
+        p = subprocess.run(
+            [hmux, "--external", "--as", "defer", "send", "--thread", owner,
+             "--mode", "queue", "--message-prefix", "none", "--request-id", request,
+             "--message", message, "--format", "json"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45,
+        )
+        receipt = json.loads(p.stdout)
+        if (p.returncode or receipt.get("accepted") is not True or
+                receipt.get("threadId") != owner or receipt.get("requestId") != request):
+            record("unconfirmed", exit_code=p.returncode)
+            return
+        record("accepted", submission_id=receipt.get("queuedSubmissionId"))
+    except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError) as exc:
+        record("unconfirmed", error=type(exc).__name__)
 
 
 def worker(task_dir: Path) -> int:
@@ -277,7 +283,7 @@ def worker(task_dir: Path) -> int:
         with log_path.open("ab", buffering=0) as log_file:
             log_file.write((error + "\n").encode())
 
-    write_result_if_absent(
+    finished = write_result_if_absent(
         task_dir,
         {
             "task_id": metadata["task_id"],
@@ -291,31 +297,45 @@ def worker(task_dir: Path) -> int:
             "log_path": str(log_path),
         },
     )
+    if finished and metadata.get("notify"):
+        notify_owner(task_dir, metadata["notify"])
     return 0
 
 
 def start(args: argparse.Namespace) -> int:
     if os.name not in {"nt", "posix"}:
         raise SystemExit("defer-and-resume supports Windows, macOS, and Linux")
-    if not args.command:
-        raise SystemExit("a command is required after --")
-    command = args.command[1:] if args.command[0] == "--" else args.command
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if args.after is not None:
+        if command or not math.isfinite(args.after) or args.after <= 0:
+            raise SystemExit("--after requires positive seconds and no command")
+        command = [sys.executable, "-c", "import sys,time; time.sleep(float(sys.argv[1]))", str(args.after)]
     if not command:
         raise SystemExit("a command is required after --")
-    if args.timeout is not None and args.timeout <= 0:
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
         raise SystemExit("--timeout must be greater than zero")
-    if args.review_after is not None and (not math.isfinite(args.review_after) or args.review_after <= 0):
-        raise SystemExit("--review-after must be a finite number greater than zero")
 
     current_thread = thread_id()
+    notify = None
+    if not args.no_hook:
+        notify = shutil.which("hmux")
+        if not notify:
+            raise SystemExit("completion notification requires hmux on PATH")
+        try:
+            owner = uuid.UUID(current_thread)
+        except ValueError:
+            raise SystemExit("completion notification requires a Codex thread UUID") from None
+        if str(owner) != current_thread:
+            raise SystemExit("completion notification requires a Codex thread UUID")
+    if current_thread in {".", ".."} or Path(current_thread).name != current_thread:
+        raise SystemExit("Invalid Codex thread ID")
     task_id = uuid.uuid4().hex
     task_dir = runtime_root() / current_thread / task_id
-    task_dir.mkdir(parents=True, mode=0o700)
-    os.chmod(task_dir, 0o700)
     cwd = Path(args.cwd).expanduser().resolve()
     if not cwd.is_dir():
         raise SystemExit(f"working directory does not exist: {cwd}")
 
+    task_dir.mkdir(parents=True, mode=0o700)
     write_json_atomic(
         task_dir / "metadata.json",
         {
@@ -327,20 +347,9 @@ def start(args: argparse.Namespace) -> int:
             "executable": Path(command[0]).name,
             "argument_count": max(0, len(command) - 1),
             "timeout_seconds": args.timeout,
-            "review_after_seconds": args.review_after,
-            "wait_on_start": not args.no_hook,
+            "notify": notify,
             "registered_at": now_iso(),
         },
-    )
-    armed_at = now_iso()
-    update_wait_state(
-        task_dir,
-        WAIT_DISARMED if args.no_hook else WAIT_ARMED,
-        armed_at=armed_at,
-        disarmed_at=armed_at if args.no_hook else None,
-        disarm_reason="started without hook waiting" if args.no_hook else None,
-        review_deadline_at=(parse_iso(armed_at) + timedelta(seconds=args.review_after)).isoformat()
-        if args.review_after is not None and not args.no_hook else None,
     )
     create_log(task_dir / "output.log")
 
@@ -364,7 +373,6 @@ def start(args: argparse.Namespace) -> int:
 
 def task_status(task_dir: Path) -> dict[str, Any]:
     metadata = read_json(task_dir / "metadata.json")
-    wait = read_wait_state(task_dir)
     result = stale_worker_result(task_dir)
     worker_info = read_json(task_dir / "worker.json") if (task_dir / "worker.json").exists() else {}
     if (task_dir / "ack.json").exists():
@@ -383,8 +391,11 @@ def task_status(task_dir: Path) -> dict[str, Any]:
         "state": state,
         "registered_at": metadata.get("registered_at"),
         "worker_pid": worker_info.get("pid"),
-        "wait_state": wait.get("state"),
     }
+    if metadata.get("notify"):
+        receipt = task_dir / "notify.json"
+        value["notification"] = read_json(receipt) if receipt.exists() else {
+            "state": "cancelled" if (task_dir / "cancel.json").exists() else "pending"}
     if result:
         value.update(
             {
@@ -401,11 +412,10 @@ def task_status(task_dir: Path) -> dict[str, Any]:
 def inspect(args: argparse.Namespace) -> int:
     task_dir = validate_task_dir(args.task_dir)
     value: dict[str, Any] = {"task_dir": str(task_dir), "status": task_status(task_dir)}
-    for name in ("metadata.json", "worker.json", "wait.json", "result.json", "wake.json", "ack.json"):
+    for name in ("metadata.json", "worker.json", "cancel.json", "result.json", "notify.json", "ack.json"):
         path = task_dir / name
         if path.exists():
             value[name.removesuffix(".json")] = read_json(path)
-    value["attention"] = [read_json(path) for path in sorted((task_dir / "attention").glob("*.json"))]
     print(json.dumps(value, ensure_ascii=False, indent=2))
     return 0
 
@@ -450,65 +460,12 @@ def acknowledge(args: argparse.Namespace) -> int:
     return 0
 
 
-def arm(args: argparse.Namespace) -> int:
-    task_dir = validate_task_dir(args.task_dir)
-    if (task_dir / "ack.json").exists():
-        raise SystemExit("cannot arm an acknowledged task; clean it first")
-    # A deliberate re-arm starts a new one-shot registration. The previous
-    # wake marker belongs to the old registration and must not be reused.
-    (task_dir / "wake.json").unlink(missing_ok=True)
-    armed_at = now_iso()
-    review_after = read_json(task_dir / "metadata.json").get("review_after_seconds")
-    update_wait_state(
-        task_dir,
-        WAIT_ARMED,
-        armed_at=armed_at,
-        wait_started_at=None,
-        review_deadline_at=(parse_iso(armed_at) + timedelta(seconds=review_after)).isoformat()
-        if review_after is not None else None,
-        disarmed_at=None,
-        disarm_reason=None,
-        wake_emitted_at=None,
-        wake_delivered_at=None,
-        completion_exit_code=None,
-    )
-    print(json.dumps(task_status(task_dir), ensure_ascii=False))
-    return 0
-
-
-def attention(args: argparse.Namespace) -> int:
-    task_dir = validate_task_dir(args.task_dir)
-    if not args.reason.strip():
-        raise SystemExit("--reason must not be empty")
-    metadata = read_json(task_dir / "metadata.json")
-    event_id = uuid.uuid4().hex
-    event_path = task_dir / "attention" / f"{event_id}.json"
-    event = {
-        "event_id": event_id,
-        "task_id": metadata["task_id"],
-        "created_at": now_iso(),
-        "reason": args.reason,
-        "evidence_path": str(Path(args.evidence_path).expanduser().resolve()) if args.evidence_path else None,
-    }
-    # Every publication has a unique path; consumption never changes this receipt.
-    write_json_atomic(event_path, event)
-    print(json.dumps({**event, "event_path": str(event_path)}, ensure_ascii=False))
-    return 0
-
-
-def disarm(args: argparse.Namespace) -> int:
-    task_dir = validate_task_dir(args.task_dir)
-    update_wait_state(task_dir, WAIT_DISARMED, disarmed_at=now_iso(), disarm_reason="disarmed by agent")
-    print(json.dumps(task_status(task_dir), ensure_ascii=False))
-    return 0
-
-
 def cancel(args: argparse.Namespace) -> int:
     if args.grace_seconds < 0:
         raise SystemExit("--grace-seconds cannot be negative")
     task_dir = validate_task_dir(args.task_dir)
+    write_json_atomic(task_dir / "cancel.json", {"cancelled_at": now_iso()})
     if (task_dir / "result.json").exists():
-        update_wait_state(task_dir, WAIT_CANCELLED, cancelled_at=now_iso(), cancel_reason="cancelled by agent")
         print(json.dumps(task_status(task_dir), ensure_ascii=False))
         return 0
     metadata = read_json(task_dir / "metadata.json")
@@ -530,7 +487,6 @@ def cancel(args: argparse.Namespace) -> int:
             "log_path": str(task_dir / "output.log"),
         },
     )
-    update_wait_state(task_dir, WAIT_CANCELLED, cancelled_at=now_iso(), cancel_reason="cancelled by agent")
     print(json.dumps(task_status(task_dir), ensure_ascii=False))
     return 0
 
@@ -561,7 +517,7 @@ def collect_garbage(older_than_hours: float) -> list[str]:
             result_path = task_dir / "result.json"
             if not result_path.is_file():
                 # Never collect a registration whose worker has not produced
-                # a terminal result, even when an old wait file is present.
+                # a terminal result.
                 continue
             worker_path = task_dir / "worker.json"
             if worker_path.is_file():
@@ -606,10 +562,12 @@ def parse_args() -> argparse.Namespace:
     start_parser.add_argument("--name", required=True)
     start_parser.add_argument("--cwd", default=os.getcwd())
     start_parser.add_argument("--timeout", type=float)
-    start_parser.add_argument("--review-after", type=float)
-    start_parser.add_argument(
+    start_parser.add_argument("--after", type=float, metavar="SECONDS", help="use a one-shot timer instead of a command")
+    mode = start_parser.add_mutually_exclusive_group()
+    mode.add_argument("--notify", action="store_true", help="queue a completion message to this thread (default)")
+    mode.add_argument(
         "--no-hook", action="store_true",
-        help="run in the background without Stop Hook waiting or completion wakes; use arm later to enable waiting",
+        help="run silently without a completion message",
     )
     start_parser.add_argument("command", nargs=argparse.REMAINDER)
 
@@ -627,17 +585,6 @@ def parse_args() -> argparse.Namespace:
 
     ack_parser = subparsers.add_parser("ack")
     ack_parser.add_argument("--task-dir", required=True)
-
-    arm_parser = subparsers.add_parser("arm")
-    arm_parser.add_argument("--task-dir", required=True)
-
-    attention_parser = subparsers.add_parser("attention")
-    attention_parser.add_argument("--task-dir", required=True)
-    attention_parser.add_argument("--reason", required=True)
-    attention_parser.add_argument("--evidence-path")
-
-    disarm_parser = subparsers.add_parser("disarm")
-    disarm_parser.add_argument("--task-dir", required=True)
 
     cancel_parser = subparsers.add_parser("cancel")
     cancel_parser.add_argument("--task-dir", required=True)
@@ -666,12 +613,6 @@ def main() -> int:
         return list_tasks(args)
     if args.action == "ack":
         return acknowledge(args)
-    if args.action == "arm":
-        return arm(args)
-    if args.action == "attention":
-        return attention(args)
-    if args.action == "disarm":
-        return disarm(args)
     if args.action == "cancel":
         return cancel(args)
     if args.action == "clean":

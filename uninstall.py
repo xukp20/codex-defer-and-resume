@@ -12,8 +12,6 @@ from typing import Any
 
 
 SKILL_NAME = "defer-and-resume"
-HOOK_STATUS = "Waiting for deferred work with one-shot cache keepalive"
-USER_PROMPT_HOOK_STATUS = "Disarming deferred waits on user input"
 
 
 def timestamp() -> str:
@@ -45,15 +43,12 @@ def write_json_atomic(path: Path, value: dict[str, Any]) -> None:
 def is_defer_hook(hook: Any) -> bool:
     if not isinstance(hook, dict):
         return False
-    command = str(hook.get("command", ""))
-    return hook.get("statusMessage") in {
-        HOOK_STATUS,
-        "Waiting for deferred work with periodic cache keepalive",
-        USER_PROMPT_HOOK_STATUS,
-    } or (
-        "defer-and-resume" in command
-        and command.endswith(("stop_hook.py", "user_prompt_hook.py"))
-    )
+    for key in ("command", "commandWindows", "command_windows"):
+        command = str(hook.get(key, "")).replace("\\", "/").rstrip().rstrip("\"'")
+        if command.endswith(("/defer-and-resume/scripts/stop_hook.py",
+                             "/defer-and-resume/scripts/user_prompt_hook.py")):
+            return True
+    return False
 
 
 def remove_hook(codex_home: Path) -> Path | None:
@@ -62,22 +57,28 @@ def remove_hook(codex_home: Path) -> Path | None:
         return None
     config = read_object(hooks_path)
     hooks = config.get("hooks")
-    if not isinstance(hooks, dict):
+    if hooks is None:
         return None
+    if not isinstance(hooks, dict):
+        raise SystemExit(f"{hooks_path}: 'hooks' must be a JSON object")
     changed = False
     retained_by_event: dict[str, list[Any]] = {}
     for event_name in ("Stop", "UserPromptSubmit"):
         event_groups = hooks.get(event_name)
-        if not isinstance(event_groups, list):
+        if event_groups is None:
             continue
+        if not isinstance(event_groups, list):
+            raise SystemExit(f"{hooks_path}: 'hooks.{event_name}' must be a JSON array")
         retained_groups: list[Any] = []
         for group in event_groups:
             if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
                 retained_groups.append(group)
                 continue
             remaining = [hook for hook in group["hooks"] if not is_defer_hook(hook)]
-            if len(remaining) != len(group["hooks"]):
-                changed = True
+            if len(remaining) == len(group["hooks"]):
+                retained_groups.append(group)
+                continue
+            changed = True
             if remaining:
                 updated = dict(group)
                 updated["hooks"] = remaining
@@ -110,7 +111,7 @@ def incomplete_tasks(runtime_root: Path) -> list[Path]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Uninstall the defer-and-resume Codex Skill and lifecycle Hooks"
+        description="Uninstall the defer-and-resume Codex skill"
     )
     parser.add_argument("--codex-home", type=Path, default=default_codex_home())
     parser.add_argument("--purge-runtime", action="store_true")
@@ -121,8 +122,13 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     codex_home = args.codex_home.expanduser().resolve()
-    runtime_root = codex_home / "runtime" / SKILL_NAME
-    active = incomplete_tasks(runtime_root)
+    override = os.environ.get("CODEX_DEFER_RUNTIME", "").strip()
+    roots = [] if override else [
+        codex_home.parent / ".cache" / "codex-defer-and-resume",
+        codex_home / "runtime" / SKILL_NAME,
+    ]
+    active_roots = [Path(override).expanduser()] if override else roots
+    active = [task for root in active_roots for task in incomplete_tasks(root)]
     if active and not args.force:
         names = "\n".join(f"- {path}" for path in active)
         raise SystemExit(
@@ -138,15 +144,16 @@ def main() -> int:
     else:
         print(f"Skill was not installed: {skill_path}")
 
-    if args.purge_runtime and runtime_root.exists():
-        shutil.rmtree(runtime_root)
-        print(f"Removed runtime state: {runtime_root}")
-    elif runtime_root.exists():
-        print(f"Retained runtime state: {runtime_root}")
+    for root in roots:
+        if args.purge_runtime and root.is_dir() and not root.is_symlink():
+            shutil.rmtree(root)
+            print(f"Removed runtime state: {root}")
+        elif root.exists():
+            print(f"Retained runtime state: {root}")
+    if override:
+        print("Custom runtime directories are never automatically removed.")
     if hook_backup:
-        print(f"Removed defer-and-resume lifecycle Hooks; previous config backup: {hook_backup}")
-    else:
-        print("No defer-and-resume hooks were present.")
+        print(f"Removed legacy hooks. Previous config backup: {hook_backup}")
     return 0
 
 

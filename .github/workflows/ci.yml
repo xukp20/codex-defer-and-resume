@@ -26,7 +26,5 @@ jobs:
           install.py
           uninstall.py
           skills/defer-and-resume/scripts/defer.py
-          skills/defer-and-resume/scripts/stop_hook.py
-          skills/defer-and-resume/scripts/user_prompt_hook.py
       - name: Test
         run: python -m unittest discover -s tests -v
