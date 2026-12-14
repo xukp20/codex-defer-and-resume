@@ -8,10 +8,12 @@ import math
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 import uuid
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -199,53 +201,125 @@ def stale_worker_result(task_dir: Path) -> dict[str, Any] | None:
     return read_json(task_dir / "result.json")
 
 
+@contextmanager
+def wake_slot(folder: Path):
+    """Serialize queue publication and inbox reads, including across processes."""
+    # This single row is a hint. Results and per-task receipts remain authoritative.
+    with closing(sqlite3.connect(folder / ".wake.sqlite", timeout=90)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS wake (request TEXT, submission TEXT)")
+        yield db
+
+
+def wake_message(request: str) -> str:
+    return f"Run defer.py inbox --request-id {request} and review the results before continuing."
+
+
+def still_queued(hmux: str, owner: str, request: str, submission: str) -> bool:
+    """Never attach to a consumed, edited, unrelated or unverifiable message."""
+    try:
+        p = subprocess.run(
+            [hmux, "--external", "--as", "defer", "queue", "list", "--thread", owner,
+             "--limit", "100"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+        )
+        view = json.loads(p.stdout)
+        if p.returncode or view.get("threadId") != owner:
+            return False
+        return any(
+            item.get("clientUserMessageId") == request
+            and item.get("queuedSubmissionId") == submission
+            and item.get("preview") == wake_message(request)
+            for item in view["data"]
+        )
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, AttributeError):
+        return False
+
+
+def inbox(args: argparse.Namespace) -> int:
+    """Seal just this wake. A late completion must acquire a new wake."""
+    owner = thread_id()
+    if owner in {".", ".."} or Path(owner).name != owner:
+        raise SystemExit("Invalid Codex thread ID")
+    folder = runtime_root() / owner
+    items = []
+    if folder.is_dir():
+        with wake_slot(folder) as db:
+            for path in sorted(folder.glob("*/notify.json")):
+                try:
+                    if read_json(path).get("request_id") != args.request_id:
+                        continue
+                    task = path.parent
+                    if (task / "ack.json").exists() or (task / "cancel.json").exists():
+                        continue
+                    result = read_json(task / "result.json")
+                    if not result["cancelled"]:
+                        items.append({"result": str(task / "result.json"),
+                                      "exit_code": result["exit_code"],
+                                      "timed_out": result["timed_out"]})
+                except FileNotFoundError:
+                    continue  # Concurrent cleanup.
+            db.execute("DELETE FROM wake WHERE request = ?", (args.request_id,))
+    print(json.dumps(items, ensure_ascii=False))
+    return 0
+
+
 def notify_owner(task_dir: Path, hmux: str) -> None:
-    """Claim nearby completions in this thread. Never replay an uncertain send."""
-    request = "defer-" + task_dir.name
     owner = task_dir.parent.name
     if owner != thread_id():
         raise ValueError("defer notification belongs to another thread")
-    # Only completed notification tasks publish a marker. Claiming by rename
-    # prevents two simultaneous completions from queuing the same event.
-    ready = task_dir / "notify.ready"
+    # A separate marker keeps already-running pre-inbox workers independent.
+    ready = task_dir / "inbox.ready"
     ready.touch(exist_ok=False, mode=0o600)
     time.sleep(1)
-    claimed = []
-    for marker in sorted(task_dir.parent.glob("*/notify.ready")):
-        path = marker.parent
-        try:
-            marker.rename(path / "notify.claimed")
-        except FileNotFoundError:
-            continue
-        if not (path / "cancel.json").exists() and not read_json(path / "result.json")["cancelled"]:
+    with wake_slot(task_dir.parent) as db:
+        if not ready.exists():
+            return
+        claimed = []
+        for marker in sorted(task_dir.parent.glob("*/inbox.ready")):
+            path = marker.parent
+            if (path / "cancel.json").exists() or (path / "ack.json").exists():
+                marker.unlink(missing_ok=True)
+                continue
             claimed.append(path)
-    if not claimed:
-        return
+        if not claimed:
+            return
+        publish(db, hmux, owner, claimed)
 
-    def record(state: str, **fields: Any) -> None:
+
+def publish(db: sqlite3.Connection, hmux: str, owner: str, claimed: list[Path]) -> None:
+    def record(request: str, state: str, **fields: Any) -> None:
         for path in claimed:
             write_json_atomic(path / "notify.json", dict(
                 state=state, request_id=request, updated_at=now_iso(), **fields))
+            (path / "inbox.ready").unlink(missing_ok=True)
 
-    record("sending")
-    # Never put untrusted stdout, argv, or task names into a new user turn.
-    message = "Background work finished. Read the results and continue the original task.\n" + "\n".join(
-        str(path / "result.json") for path in claimed)
+    pending = db.execute("SELECT request, submission FROM wake").fetchone()
+    if pending and still_queued(hmux, owner, *pending):
+        record(pending[0], "accepted", submission_id=pending[1], joined=True)
+        return
+
+    request = "defer-" + claimed[0].name
+    record(request, "sending")
     try:
         p = subprocess.run(
             [hmux, "--external", "--as", "defer", "send", "--thread", owner,
              "--mode", "queue", "--message-prefix", "none", "--request-id", request,
-             "--message", message, "--format", "json"],
+             "--message", wake_message(request), "--format", "json"],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45,
         )
         receipt = json.loads(p.stdout)
         if (p.returncode or receipt.get("accepted") is not True or
                 receipt.get("threadId") != owner or receipt.get("requestId") != request):
-            record("unconfirmed", exit_code=p.returncode)
+            record(request, "unconfirmed", exit_code=p.returncode)
             return
-        record("accepted", submission_id=receipt.get("queuedSubmissionId"))
+        submission = receipt.get("queuedSubmissionId")
+        if submission:
+            db.execute("DELETE FROM wake")
+            db.execute("INSERT INTO wake VALUES (?, ?)", (request, submission))
+        record(request, "accepted", submission_id=submission)
     except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError) as exc:
-        record("unconfirmed", error=type(exc).__name__)
+        record(request, "unconfirmed", error=type(exc).__name__)
 
 
 def worker(task_dir: Path) -> int:
@@ -574,6 +648,9 @@ def parse_args() -> argparse.Namespace:
     worker_parser = subparsers.add_parser("_worker")
     worker_parser.add_argument("task_dir")
 
+    inbox_parser = subparsers.add_parser("inbox")
+    inbox_parser.add_argument("--request-id", required=True)
+
     inspect_parser = subparsers.add_parser("inspect")
     inspect_parser.add_argument("--task-dir", required=True)
 
@@ -605,6 +682,8 @@ def main() -> int:
         return start(args)
     if args.action == "_worker":
         return worker(validate_task_dir(args.task_dir))
+    if args.action == "inbox":
+        return inbox(args)
     if args.action == "inspect":
         return inspect(args)
     if args.action == "status":

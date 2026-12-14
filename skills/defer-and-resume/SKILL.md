@@ -23,7 +23,14 @@ Use `start --no-hook` for silent results when another mechanism already handles 
 
 ## Resume
 
-Read each listed result.json and only the necessary part of output.log. Check current user instructions, job ID and whether another owner already acted. Respect cancellation and avoid duplicate work. Nearby completions can share one message. The runner sends paths only. Do not include secrets in names, output or prompts.
+On a wake, run the installed script with the exact request ID from the message.
+
+```bash
+runner="${CODEX_HOME:-$HOME/.codex}/skills/defer-and-resume/scripts/defer.py"
+python3 "$runner" inbox --request-id "$request_id"
+```
+
+This returns all unacknowledged results for that wake, including failures and timeouts. Later completions get a new wake. Read each listed result.json and only the necessary part of output.log. Check current user instructions, job ID and whether another owner already acted. Respect cancellation and avoid duplicate work. Acknowledge handled results individually. Rereading a wake lists only remaining results. The runner sends a request ID only. Do not include secrets in names, output or prompts.
 
 ```bash
 python3 "$runner" status --task-dir "$task_dir"

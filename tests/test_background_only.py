@@ -62,7 +62,9 @@ class BackgroundOnlyTests(unittest.TestCase):
         args = json.loads((Path(self.temp.name) / 'sent').read_text())
         self.assertEqual(args[args.index('--mode') + 1], 'queue')
         self.assertEqual(args[args.index('--thread') + 1], self.env['CODEX_THREAD_ID'])
-        self.assertIn(str(task / 'result.json'), args[args.index('--message') + 1])
+        request = self.notification(task)['request_id']
+        self.assertIn('inbox --request-id ' + request, args[args.index('--message') + 1])
+        self.assertEqual(self.cli('inbox', '--request-id', request)[0]['result'], str(task / 'result.json'))
         self.assertEqual(self.cli('inspect', '--task-dir', str(task))['notify']['state'], 'accepted')
 
     def test_missing_transport_cannot_silently_lose_wake(self):
@@ -85,10 +87,23 @@ class BackgroundOnlyTests(unittest.TestCase):
         executable.write_text(f'#!{sys.executable}\n' + """
 import json, os, sys
 args = sys.argv
-with open(os.environ['PATH'] + '/sent', 'a') as out:
-    print(json.dumps(args), file=out)
-print(json.dumps(dict(accepted='FAIL_SEND' not in os.environ,
-    requestId=args[args.index('--request-id') + 1], threadId=args[args.index('--thread') + 1])))
+from pathlib import Path
+root = Path(os.environ['PATH'])
+owner = args[args.index('--thread') + 1]
+request = lambda row: row[row.index('--request-id') + 1]
+if 'list' in args:
+    if 'FAIL_LIST' in os.environ:
+        sys.exit(1)
+    rows = [json.loads(line) for line in (root / 'sent').read_text().splitlines()]
+    print(json.dumps(dict(threadId=owner, data=[
+        dict(clientUserMessageId=request(row), queuedSubmissionId='sub-' + request(row),
+             preview=row[row.index('--message') + 1][:120])
+        for row in rows if not (root / request(row)).exists()])))
+else:
+    with (root / 'sent').open('a') as out:
+        print(json.dumps(args), file=out)
+    print(json.dumps(dict(accepted='FAIL_SEND' not in os.environ,
+        queuedSubmissionId='sub-' + request(args), requestId=request(args), threadId=owner)))
 """)
         executable.chmod(0o700)
 
@@ -118,11 +133,52 @@ print(json.dumps(dict(accepted='FAIL_SEND' not in os.environ,
         self.assertEqual(args[args.index('--mode') + 1], 'queue')
         self.assertEqual(args[args.index('--thread') + 1], self.env['CODEX_THREAD_ID'])
         msg = args[args.index('--message') + 1]
-        for task in (first, second):
-            self.assertIn(task.name, msg)
+        results = self.cli('inbox', '--request-id', a['request_id'])
+        self.assertEqual({row['result'] for row in results}, {str(t / 'result.json') for t in (first, second)})
         self.assertNotIn(cancelled.name, msg)
         self.assertNotIn('private-name', msg)
         self.assertEqual(self.result(cancelled)['exit_code'], 130)
+
+    @unittest.skipUnless(os.name == 'posix', 'test uses a local executable')
+    def test_staggered_failure_timeout_and_next_wake(self):
+        self.fake_queue()
+        first = self.start("print('finished')", no_hook=False)
+        request = self.notification(first)['request_id']
+        # Only start these after the first message has been accepted.
+        failed = self.start('raise SystemExit(8)', no_hook=False)
+        late = self.start('import time; time.sleep(10)', no_hook=False, timeout=0.1)
+        for task in (failed, late):
+            receipt = self.notification(task)
+            self.assertTrue(receipt['joined'])
+            self.assertEqual(receipt['request_id'], request)
+        sent = Path(self.temp.name) / 'sent'
+        self.assertEqual(len(sent.read_text().splitlines()), 1)
+        batch = self.cli('inbox', '--request-id', request)
+        self.assertEqual(sorted(r['exit_code'] for r in batch), [0, 8, 124])
+        self.assertEqual(sum(r['timed_out'] for r in batch), 1)
+        self.cli('ack', '--task-dir', str(first))
+        self.assertEqual(len(self.cli('inbox', '--request-id', request)), 2)
+
+        # The fake queue still shows the original message. A sealed batch
+        # must not absorb anything arriving after the reader took it.
+        next_task = self.start('pass', no_hook=False)
+        next_id = self.notification(next_task)['request_id']
+        self.assertNotEqual(next_id, request)
+        self.assertEqual(len(sent.read_text().splitlines()), 2)
+        self.assertEqual(len(self.cli('inbox', '--request-id', request)), 2)
+        self.assertEqual(len(self.cli('inbox', '--request-id', next_id)), 1)
+
+    @unittest.skipUnless(os.name == 'posix', 'test uses a local executable')
+    def test_departed_wake_or_failed_lookup_cannot_swallow_new_work(self):
+        self.fake_queue()
+        one = self.notification(self.start('pass', no_hook=False))['request_id']
+        (Path(self.temp.name) / one).touch()
+        two = self.notification(self.start('pass', no_hook=False))['request_id']
+        self.env['FAIL_LIST'] = '1'
+        three = self.notification(self.start('pass', no_hook=False))['request_id']
+        self.assertEqual(len({one, two, three}), 3)
+        for key in (one, two, three):
+            self.assertEqual(len(self.cli('inbox', '--request-id', key)), 1)
 
     @unittest.skipUnless(os.name == 'posix', 'test uses a local executable')
     def test_timer_timeout_notifies_once_without_rearming(self):
